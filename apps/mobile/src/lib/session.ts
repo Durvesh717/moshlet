@@ -1,7 +1,25 @@
 import {
+  checkHcHello,
+  docAddSpace,
+  docAddTab,
+  docRemovePane,
+  docRenameTab,
+  docSplitPane,
+  freshId,
+  HcApi,
+  HcState,
+  hcToSnapshot,
+  HERDR_APP_DOC,
   HerdrApi,
   HostLink,
+  localId,
+  parseHerdrAppDoc,
+  posix,
+  qualifyId,
+  seenWriteTurn,
   ShellError,
+  splitMachineId,
+  updateHerdrAppDoc,
   historyAbove,
   layoutScrollback,
   linkNeverHeard,
@@ -14,6 +32,9 @@ import {
   primaryPane,
   tabName,
   tabsOf,
+  type HcWatch,
+  type HerdrAppDoc,
+  type HostBackend,
   type Link,
   type Snapshot,
   type SplitDirection,
@@ -22,7 +43,7 @@ import { AppState, type AppStateStatus } from "react-native";
 import * as Network from "expo-network";
 import { alerts, nativeUdp, setLowLatencyWifi } from "../../modules/moshlet-native";
 import { forgetDeviceKey, type HostKey, type SshConnection } from "../../modules/moshlet-native/ssh";
-import { saveHosts, type Host } from "./hosts";
+import { hostBackend, saveHosts, type Host } from "./hosts";
 import { deviceIdentity, signIn, SignInError } from "./ssh";
 import { NO_SCROLLBACK, toast, useApp, type AppState as Store, type LinkUi } from "./store";
 
@@ -48,6 +69,7 @@ const CLEAN = { snapshot: null, paneId: null, terminal: null, link: null, scroll
  */
 export class HostSession {
   readonly host: Host;
+  readonly backend: HostBackend;
   private conn: SshConnection | null = null;
   private link: HostLink | null = null;
   /** Marks this device's mosh-servers on the computer (from its key's fingerprint). */
@@ -55,6 +77,13 @@ export class HostSession {
   private firstConnect = true;
   private connecting = false;
   private watch: { close(): void } | null = null;
+  private hcWatch: HcWatch | null = null;
+  private hcState: HcState | null = null;
+  private hcDocs: Record<string, HerdrAppDoc> = {};
+  private hcVersion = "";
+  private hcHome = "";
+  private hcDocsTimer: ReturnType<typeof setTimeout> | null = null;
+  private hcSeenWritten = new Map<string, number>();
   private closed = false;
   private attempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,6 +110,7 @@ export class HostSession {
 
   constructor(host: Host) {
     this.host = host;
+    this.backend = hostBackend(host);
     set({ ...CLEAN, activeHostId: host.id, session: host.session, sessions: [], conn: { kind: "connecting" } });
     this.subs.push(AppState.addEventListener("change", (s) => this.onAppState(s)));
     this.subs.push(Network.addNetworkStateListener(() => this.networkChanged()));
@@ -126,11 +156,24 @@ export class HostSession {
     // to the key it presents now, rather than staying open to whoever answers.
     if (!this.host.hostKey) this.persist({ hostKey: conn.hostKey, keyType: conn.keyType });
     const link = new HostLink(conn);
-    let sessions;
+    let sessions: { name: string; running: boolean; default: boolean }[];
     try {
       // A fresh start has no terminals yet, so any of this device's mosh-servers are leftovers from a killed app.
       if (this.firstConnect) await link.endMoshSessions(this.tag).catch(() => 0);
-      sessions = await link.sessions();
+      if (this.backend === "hc") {
+        const sName = get().session || "default";
+        const hello = await new HcApi(link.hc(sName)).hello();
+        const compat = checkHcHello(hello);
+        if (!compat.ok) throw new Error(compat.message);
+        this.hcVersion = hello.version;
+        this.hcHome = await conn
+          .exec(posix('printf %s "$HOME"'))
+          .then((r) => r.stdout.trim())
+          .catch(() => "");
+        sessions = [{ name: sName, running: true, default: sName === "default" }];
+      } else {
+        sessions = await link.sessions();
+      }
     } catch (e) {
       conn.close();
       if (this.closed) return;
@@ -166,6 +209,12 @@ export class HostSession {
   private dropLink(): void {
     this.watch?.close();
     this.watch = null;
+    this.hcWatch?.close();
+    this.hcWatch = null;
+    if (this.hcDocsTimer) {
+      clearTimeout(this.hcDocsTimer);
+      this.hcDocsTimer = null;
+    }
     this.watchKey = "";
     this.conn = null;
     this.link = null;
@@ -227,8 +276,14 @@ export class HostSession {
     return new HerdrApi(this.link.herdr(get().session));
   }
 
+  private hc(): HcApi {
+    if (!this.link) throw new Error(`Not connected to ${this.host.name}`);
+    return new HcApi(this.link.hc(get().session));
+  }
+
   /** herdr's sessions, fresh (the session switcher shows whether each is running). */
   async refreshSessions(): Promise<void> {
+    if (this.backend === "hc") return;
     try {
       if (this.link) this.update({ sessions: await this.link.sessions() });
     } catch {
@@ -244,7 +299,7 @@ export class HostSession {
     alerts.unwatch();
     this.clearAlerts();
     for (const s of this.subs) s.remove();
-    for (const t of [this.reconnectTimer, this.refreshTimer]) if (t) clearTimeout(t);
+    for (const t of [this.reconnectTimer, this.refreshTimer, this.hcDocsTimer]) if (t) clearTimeout(t);
     for (const t of [this.pollTimer, this.healthTimer]) if (t) clearInterval(t);
     setLowLatencyWifi(false);
     // Reset the store now, while it's still this session's: the next computer may open before the
@@ -287,14 +342,18 @@ export class HostSession {
     }
     this.refreshing = true;
     try {
-      const before = get().snapshot;
-      const snapshot = await this.herdr().snapshot();
-      if (this.closed) return;
-      // Polls mostly return what we already have; replacing it would redraw every screen that reads it.
-      if (snapshotKey(before) !== snapshotKey(snapshot)) this.update({ snapshot });
-      this.followClosedPane(before, snapshot);
-      void this.alertApprovals(before, snapshot);
-      await this.ensureWatch(snapshot.panes.map((p) => p.pane_id));
+      if (this.backend === "hc") {
+        await this.refreshHc();
+      } else {
+        const before = get().snapshot;
+        const snapshot = await this.herdr().snapshot();
+        if (this.closed) return;
+        // Polls mostly return what we already have; replacing it would redraw every screen that reads it.
+        if (snapshotKey(before) !== snapshotKey(snapshot)) this.update({ snapshot });
+        this.followClosedPane(before, snapshot);
+        void this.alertApprovals(before, snapshot);
+        await this.ensureWatch(snapshot.panes.map((p) => p.pane_id));
+      }
     } catch (e) {
       // The reconnect loop handles a dead link; a failed poll isn't worth surfacing.
       this.callFailed(e);
@@ -305,6 +364,131 @@ export class HostSession {
         this.refreshNow();
       }
     }
+  }
+
+  private async refreshHc(): Promise<void> {
+    if (!this.link || this.closed) return;
+    await this.ensureHcWatch();
+    const api = this.hc();
+    const [listed, docs] = await Promise.all([
+      this.hcWatch && this.hcState ? Promise.resolve(null) : api.listTerminals(),
+      this.fetchHcDocs(api),
+    ]);
+    if (this.closed) return;
+    if (listed && !this.hcWatch) this.hcState = new HcState(0, listed.terminals);
+    this.hcDocs = docs;
+    this.publishHcSnapshot();
+  }
+
+  private async fetchHcDocs(api: HcApi): Promise<Record<string, HerdrAppDoc>> {
+    const machines = await api.listMachines().catch(() => []);
+    const targets: (string | undefined)[] = [
+      undefined,
+      ...machines.filter((m) => !m.temporary && m.connected !== false).map((m) => m.name),
+    ];
+    const docs: Record<string, HerdrAppDoc> = {};
+    await Promise.all(
+      targets.map(async (m) => {
+        try {
+          const got = await api.getDoc(HERDR_APP_DOC, m);
+          docs[m ?? ""] = parseHerdrAppDoc(got.value);
+        } catch {
+          // Offline remote machine: leave its previous doc out until it reconnects.
+        }
+      }),
+    );
+    if (!docs[""]) docs[""] = parseHerdrAppDoc(null);
+    return docs;
+  }
+
+  private reloadHcDocsSoon(): void {
+    if (this.closed || !this.link) return;
+    if (!this.foreground) {
+      void this.reloadHcDocs();
+      return;
+    }
+    if (this.hcDocsTimer) return;
+    this.hcDocsTimer = setTimeout(() => {
+      this.hcDocsTimer = null;
+      void this.reloadHcDocs();
+    }, 120);
+  }
+
+  private async reloadHcDocs(): Promise<void> {
+    if (this.closed || !this.link) return;
+    try {
+      this.hcDocs = await this.fetchHcDocs(this.hc());
+      if (!this.closed) this.publishHcSnapshot();
+    } catch (e) {
+      this.callFailed(e);
+    }
+  }
+
+  private publishHcSnapshot(): void {
+    if (this.closed || !this.hcState) return;
+    const before = get().snapshot;
+    const snapshot = hcToSnapshot({
+      terminals: this.hcState.live(),
+      docs: this.hcDocs,
+      home: this.hcHome,
+      version: this.hcVersion || undefined,
+    });
+    if (snapshotKey(before) !== snapshotKey(snapshot)) this.update({ snapshot });
+    this.followClosedPane(before, snapshot);
+    void this.alertApprovals(before, snapshot);
+    this.syncHcSeen();
+  }
+
+  private async ensureHcWatch(): Promise<void> {
+    const link = this.link;
+    const key = `hc|${get().session}`;
+    if (!link || key === this.watchKey) return;
+    this.watchKey = key;
+    this.hcWatch?.close();
+    this.hcWatch = null;
+    try {
+      const w = await link.watchHc(
+        get().session,
+        (msg) => {
+          if (this.hcWatch !== w || !this.hcState) return;
+          const changed = this.hcState.applyMessage(msg);
+          if (changed.docs) this.reloadHcDocsSoon();
+          if (changed.terminals) this.publishHcSnapshot();
+        },
+        () => {
+          if (this.hcWatch !== w) return;
+          this.hcWatch = null;
+          this.watchKey = "";
+          setTimeout(() => this.refreshSoon(), 2000);
+        },
+      );
+      if (this.link !== link || this.watchKey !== key) {
+        w.close();
+        return;
+      }
+      this.hcWatch = w;
+      this.hcState = new HcState(w.initial.seq, w.initial.terminals);
+    } catch {
+      if (this.watchKey === key) this.watchKey = "";
+    }
+  }
+
+  /** Shares what the user is looking at as `herdr.seen=<turn>` so the desktop app clears "done" too. */
+  private syncHcSeen(): void {
+    if (this.backend !== "hc" || !this.foreground || this.closed || !this.link || !this.hcState) return;
+    const paneId = get().paneId;
+    const pane = paneId ? get().snapshot?.panes.find((p) => p.pane_id === paneId) : undefined;
+    if (!pane) return;
+    const t = this.hcState.get(pane.terminal_id);
+    if (!t) return;
+    const turn = seenWriteTurn(t, this.hcSeenWritten.get(t.address));
+    if (turn === null) return;
+    this.hcSeenWritten.set(t.address, turn);
+    void this.hc()
+      .labelTerminal(t.address, { "herdr.seen": String(turn) })
+      .catch(() => {
+        if (this.hcSeenWritten.get(t.address) === turn) this.hcSeenWritten.delete(t.address);
+      });
   }
 
   /** When the open pane closes (from here or on the computer), move to its neighbour instead of a dead screen. */
@@ -355,6 +539,11 @@ export class HostSession {
     this.update({ session: name, snapshot: null, paneId: null });
     this.watch?.close();
     this.watch = null;
+    this.hcWatch?.close();
+    this.hcWatch = null;
+    this.hcState = null;
+    this.hcDocs = {};
+    this.hcSeenWritten.clear();
     this.watchKey = "";
     this.persist({ session: name });
     void this.refresh().then(() => this.openPane(this.initialPane()));
@@ -386,6 +575,7 @@ export class HostSession {
     const prev = get().paneId;
     this.update({ paneId, scrollback: NO_SCROLLBACK, historyMode: false, attachError: null });
     this.persist({ lastPane: { ...this.host.lastPane, [get().session]: paneId } });
+    this.syncHcSeen();
     if (prev !== paneId || fresh || !get().terminal) void this.attach(paneId);
   }
 
@@ -404,7 +594,10 @@ export class HostSession {
     this.update({ attaching: true, attachError: null });
     const [cols, rows] = this.grid[0] > 0 ? this.grid : [60, 30];
     try {
-      const m = await link.startMosh(get().session, pane.terminal_id, this.tag);
+      const m =
+        this.backend === "hc"
+          ? await link.startMoshHc(get().session, pane.terminal_id, this.tag, 0)
+          : await link.startMosh(get().session, pane.terminal_id, this.tag);
       if (seq !== this.attachSeq) {
         void link.stopMosh(m.pid, this.tag).catch(() => {});
         return;
@@ -513,6 +706,7 @@ export class HostSession {
       this.clearAlerts();
       this.networkChanged();
       this.refreshSoon();
+      this.syncHcSeen();
       const id = get().paneId;
       if (id && !get().terminal) void this.attach(id);
     }
@@ -582,20 +776,28 @@ export class HostSession {
 
   // ---------------------------------------------------------------- history
 
-  /** The History button: herdr's history above the screen, read at one content revision and laid out locally. */
+  /** The History button: history above the screen, laid out locally. */
   async openHistory(cols: number): Promise<void> {
     const paneId = get().paneId;
     if (!paneId || cols <= 0) return;
     try {
-      const api = this.herdr();
       let lines: string[] = [];
-      for (let i = 0; i < 3; i++) {
-        const [visible, recent] = await Promise.all([
-          api.readPane(paneId, "visible", { ansi: true }),
-          api.readPane(paneId, "recent", { lines: SCROLLBACK_LINES, ansi: true }),
-        ]);
+      if (this.backend === "hc") {
+        const termId = this.hcTerminalId(paneId);
+        if (!termId) return;
+        const api = this.hc();
+        const [visible, recent] = await Promise.all([api.readTerminal(termId, 0), api.readTerminal(termId, SCROLLBACK_LINES)]);
         lines = historyAbove(recent.text, visible.text);
-        if (visible.revision === recent.revision) break;
+      } else {
+        const api = this.herdr();
+        for (let i = 0; i < 3; i++) {
+          const [visible, recent] = await Promise.all([
+            api.readPane(paneId, "visible", { ansi: true }),
+            api.readPane(paneId, "recent", { lines: SCROLLBACK_LINES, ansi: true }),
+          ]);
+          lines = historyAbove(recent.text, visible.text);
+          if (visible.revision === recent.revision) break;
+        }
       }
       if (get().paneId !== paneId) return;
       if (lines.length === 0) {
@@ -626,7 +828,28 @@ export class HostSession {
     })();
   }
 
+  private actHc(label: string, fn: (api: HcApi) => Promise<unknown>): void {
+    void (async () => {
+      try {
+        await fn(this.hc());
+        this.refreshSoon();
+      } catch (e) {
+        this.callFailed(e);
+        toast(`${label}: ${(e as Error).message}`);
+      }
+    })();
+  }
+
+  private hcTerminalId(paneId: string): string | undefined {
+    return get().snapshot?.panes.find((p) => p.pane_id === paneId)?.terminal_id ?? paneId;
+  }
+
   sendKeys(paneId: string, keys: string[]): void {
+    if (this.backend === "hc") {
+      const t = this.hcTerminalId(paneId);
+      if (t) this.actHc("Keys", (api) => api.sendKeys(t, keys));
+      return;
+    }
     this.act("Keys", (api) => api.sendKeys(paneId, keys));
   }
 
@@ -635,11 +858,42 @@ export class HostSession {
     const paneId = get().paneId;
     const snap = get().snapshot;
     if (!paneId || !snap) return;
+    if (this.backend === "hc") {
+      const t = this.hcTerminalId(paneId);
+      if (t) this.actHc("Send", (api) => api.sendText(t, text, { force: true }));
+      return;
+    }
     const agent = agentIn(snap, paneId);
     this.act("Send", (api) => (agent ? api.promptAgent(paneId, text) : api.sendText(paneId, text, true)));
   }
 
   split(paneId: string, direction: SplitDirection): void {
+    if (this.backend === "hc") {
+      const pane = get().snapshot?.panes.find((p) => p.pane_id === paneId);
+      if (!pane || !pane.workspace_id || pane.workspace_id === "hc-terminals") return;
+      const { machine } = splitMachineId(pane.workspace_id);
+      const localSpace = localId(pane.workspace_id, machine);
+      const localTab = localId(pane.tab_id, machine);
+      const localPane = localId(pane.pane_id, machine);
+      const cwd = pane.foreground_cwd ?? pane.cwd;
+      this.actHc("Split", async (api) => {
+        const created = await api.runTerminal({
+          cwd,
+          on: machine,
+          keep: true,
+          labels: { "herdr.space": localSpace, "herdr.tab": localTab, "herdr.seen": "0" },
+        });
+        const newPaneLocal = freshId("p");
+        const containerLocal = freshId("s");
+        const localTerm = localId(created.address, machine);
+        await updateHerdrAppDoc(api, machine, (doc) =>
+          docSplitPane(doc, localPane, direction, { containerId: containerLocal, paneId: newPaneLocal, terminal: localTerm }),
+        );
+        await this.refresh();
+        this.openPane(qualifyId(newPaneLocal, machine));
+      });
+      return;
+    }
     this.act("Split", async (api) => {
       const pane = await api.splitPane(paneId, direction);
       await this.refresh();
@@ -648,10 +902,45 @@ export class HostSession {
   }
 
   closePane(paneId: string): void {
+    if (this.backend === "hc") {
+      const pane = get().snapshot?.panes.find((p) => p.pane_id === paneId);
+      const termId = pane?.terminal_id ?? paneId;
+      this.actHc("Close", async (api) => {
+        if (pane && pane.workspace_id && pane.workspace_id !== "hc-terminals") {
+          const { machine } = splitMachineId(pane.workspace_id);
+          const localPane = localId(pane.pane_id, machine);
+          await updateHerdrAppDoc(api, machine, (doc) => docRemovePane(doc, localPane)).catch(() => {});
+        }
+        await api.killTerminal(termId);
+      });
+      return;
+    }
     this.act("Close", (api) => api.closePane(paneId));
   }
 
   newTab(workspaceId: string): void {
+    if (this.backend === "hc") {
+      if (workspaceId === "hc-terminals") return this.newWorkspace();
+      const { machine } = splitMachineId(workspaceId);
+      const localSpace = localId(workspaceId, machine);
+      const existingPane = get().snapshot?.panes.find((p) => p.workspace_id === workspaceId);
+      const cwd = existingPane?.foreground_cwd ?? existingPane?.cwd ?? this.hcDocs[machine ?? ""]?.spaces.find((s) => s.id === localSpace)?.folder;
+      this.actHc("New tab", async (api) => {
+        const tabLocal = freshId("t");
+        const paneLocal = freshId("p");
+        const created = await api.runTerminal({
+          cwd: cwd || undefined,
+          on: machine,
+          keep: true,
+          labels: { "herdr.space": localSpace, "herdr.tab": tabLocal, "herdr.seen": "0" },
+        });
+        const localTerm = localId(created.address, machine);
+        await updateHerdrAppDoc(api, machine, (doc) => docAddTab(doc, localSpace, { tabId: tabLocal, paneId: paneLocal, terminal: localTerm }));
+        await this.refresh();
+        this.openPane(qualifyId(paneLocal, machine));
+      });
+      return;
+    }
     this.act("New tab", async (api) => {
       const pane = await api.createTab(workspaceId);
       await this.refresh();
@@ -660,6 +949,30 @@ export class HostSession {
   }
 
   newWorkspace(label?: string): void {
+    if (this.backend === "hc") {
+      this.actHc("New workspace", async (api) => {
+        const spaceLocal = freshId("s");
+        const tabLocal = freshId("t");
+        const paneLocal = freshId("p");
+        const created = await api.runTerminal({
+          keep: true,
+          labels: { "herdr.space": spaceLocal, "herdr.tab": tabLocal, "herdr.seen": "0" },
+        });
+        await updateHerdrAppDoc(api, undefined, (doc) =>
+          docAddSpace(doc, {
+            spaceId: spaceLocal,
+            name: label ?? "",
+            folder: created.cwd,
+            tabId: tabLocal,
+            paneId: paneLocal,
+            terminal: created.address,
+          }),
+        );
+        await this.refresh();
+        this.openPane(paneLocal);
+      });
+      return;
+    }
     this.act("New workspace", async (api) => {
       const pane = await api.createWorkspace(label);
       await this.refresh();
@@ -668,10 +981,54 @@ export class HostSession {
   }
 
   renameTab(tabId: string, label: string): void {
+    if (this.backend === "hc") {
+      const tab = get().snapshot?.tabs.find((t) => t.tab_id === tabId);
+      if (!tab || tab.workspace_id === "hc-terminals") return;
+      const { machine } = splitMachineId(tab.workspace_id);
+      const localTab = localId(tabId, machine);
+      this.actHc("Rename", (api) => updateHerdrAppDoc(api, machine, (doc) => docRenameTab(doc, localTab, label)));
+      return;
+    }
     this.act("Rename", (api) => api.renameTab(tabId, label));
   }
 
   startAgent(paneId: string, kind: string): void {
+    if (this.backend === "hc") {
+      const pane = get().snapshot?.panes.find((p) => p.pane_id === paneId);
+      const argv = kind === "codex" ? ["codex", "--no-daemon"] : [kind];
+      const inDoc = pane && pane.workspace_id && pane.workspace_id !== "hc-terminals";
+      const machine = inDoc ? splitMachineId(pane.workspace_id).machine : undefined;
+      const localSpace = inDoc ? localId(pane.workspace_id, machine) : freshId("s");
+      const cwd = pane?.foreground_cwd ?? pane?.cwd;
+      this.actHc(`Start ${kind}`, async (api) => {
+        const tabLocal = freshId("t");
+        const paneLocal = freshId("p");
+        const created = await api.runTerminal({
+          argv,
+          cwd,
+          on: machine,
+          keep: true,
+          labels: { "herdr.space": localSpace, "herdr.tab": tabLocal, "herdr.seen": "0" },
+        });
+        const localTerm = localId(created.address, machine);
+        await updateHerdrAppDoc(api, machine, (doc) =>
+          inDoc
+            ? docAddTab(doc, localSpace, { tabId: tabLocal, name: kind, paneId: paneLocal, terminal: localTerm })
+            : docAddSpace(doc, {
+                spaceId: localSpace,
+                name: "",
+                folder: created.cwd,
+                tabId: tabLocal,
+                tabName: kind,
+                paneId: paneLocal,
+                terminal: localTerm,
+              }),
+        );
+        await this.refresh();
+        this.openPane(qualifyId(paneLocal, machine));
+      });
+      return;
+    }
     const taken = new Set((get().snapshot?.agents ?? []).map((a) => a.name ?? a.agent));
     let name = kind;
     for (let i = 2; taken.has(name); i++) name = `${kind}-${i}`;
@@ -679,18 +1036,32 @@ export class HostSession {
   }
 
   readVisible(paneId: string): Promise<string> {
+    if (this.backend === "hc") {
+      const t = this.hcTerminalId(paneId);
+      return t ? this.hc().readTerminal(t, 0).then((r) => r.text) : Promise.resolve("");
+    }
     return this.herdr().readPane(paneId, "visible").then((r) => r.text);
   }
 
   /** The screen with its colours, which show a question form's open tab. */
   readScreen(paneId: string): Promise<string> {
+    if (this.backend === "hc") {
+      const live = paneId === get().paneId ? get().terminal : null;
+      if (live) return Promise.resolve(live.screen.ansiText());
+      return this.readVisible(paneId);
+    }
     return this.herdr().readPane(paneId, "visible", { ansi: true }).then((r) => r.text);
   }
 
   /** Keys sent and waited for, for answering a dialog step by step. A failure is thrown, not shown. */
   async keysNow(paneId: string, keys: string[]): Promise<void> {
     try {
-      await this.herdr().sendKeys(paneId, keys);
+      if (this.backend === "hc") {
+        const t = this.hcTerminalId(paneId);
+        if (t) await this.hc().sendKeys(t, keys);
+      } else {
+        await this.herdr().sendKeys(paneId, keys);
+      }
     } catch (e) {
       this.callFailed(e);
       throw e;
@@ -700,7 +1071,17 @@ export class HostSession {
   /** Text typed into the pane as it is, without Enter, and waited for. */
   async typeNow(paneId: string, text: string): Promise<void> {
     try {
-      await this.herdr().sendText(paneId, text, false);
+      if (this.backend === "hc") {
+        const live = paneId === get().paneId ? get().terminal : null;
+        if (live) {
+          live.write(new TextEncoder().encode(text));
+          return;
+        }
+        const t = this.hcTerminalId(paneId);
+        if (t) await this.hc().sendKeys(t, Array.from(text));
+      } else {
+        await this.herdr().sendText(paneId, text, false);
+      }
     } catch (e) {
       this.callFailed(e);
       throw e;

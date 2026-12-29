@@ -12,7 +12,31 @@ export function localShell(env: Record<string, string> = {}): Shell {
 
 /** Runs commands over SSH with the `ssh` command, so they go through the account's real login shell. */
 export function sshShell(port: number, key: string): Shell {
-  const args = ["-p", String(port), "-i", key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "127.0.0.1"];
+  const args = [
+    "-F",
+    "/dev/null",
+    "-p",
+    String(port),
+    "-i",
+    key,
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "LogLevel=ERROR",
+    "-o",
+    "SendEnv=XDG_STATE_HOME",
+    "-o",
+    "SendEnv=XDG_RUNTIME_DIR",
+    "-o",
+    "SendEnv=XDG_CONFIG_HOME",
+    "-o",
+    "SendEnv=HERDR_CONFIG_PATH",
+    "127.0.0.1",
+  ];
   return processShell((command) => spawn("ssh", [...args, "--", command]));
 }
 
@@ -90,6 +114,7 @@ export async function startTestSshd(): Promise<{ port: number; key: string; stop
       "PasswordAuthentication no",
       "KbdInteractiveAuthentication no",
       "PubkeyAuthentication yes",
+      "AcceptEnv XDG_STATE_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME HERDR_CONFIG_PATH",
       // The test's mosh-servers outlive their SSH sessions, as on a real computer.
       "MaxSessions 20",
     ].join("\n") + "\n",

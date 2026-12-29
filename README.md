@@ -2,8 +2,8 @@
 
 A phone and tablet client for your coding agents: watch and steer them from Android today, and
 iPhone and iPad next. It signs in over SSH and streams panes from `mosh-server`, so they survive
-bad networks and sleep. Today it works with herdr; tmux sessions, plain terminals and single
-agents come next.
+bad networks and sleep. Today it works with both the Herdr desktop app (`herdr-core` / `hc`) and
+`herdr` TUI; tmux sessions, plain terminals and agent chat come next.
 
 ## Layout
 
@@ -25,11 +25,11 @@ Setting up a computer in the app walks through it once:
 4. Sign in once with your password so the app can add its key (or add the key line yourself)
 5. The app checks for mosh and herdr, then you pick a herdr session
 
-After that, herdr's API runs through `herdr remote-api-bridge` over SSH, and each pane opens
-in a `mosh-server` running `herdr terminal attach --takeover`. The terminal itself flows over
-mosh's protocol (UDP 60000-61000 on the Tailscale address), end to end between the app's own
-mosh-compatible client and the server. To remove a device, delete its line from
-`~/.ssh/authorized_keys` on the computer.
+After that, Moshlet speaks to the Herdr desktop app via `hc connect` (or `herdr remote-api-bridge`
+for `herdr` TUI) over SSH, and each pane opens in a `mosh-server` running `hc attach` (or
+`herdr terminal attach --takeover`). The terminal itself flows over mosh's protocol (UDP
+60000-61000 on the Tailscale address), end to end between the app's own mosh-compatible client
+and the server. To remove a device, delete its line from `~/.ssh/authorized_keys` on the computer.
 
 ## Plan
 

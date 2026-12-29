@@ -61,6 +61,8 @@ export interface Agent {
   cwd?: string;
   terminal_title_stripped?: string;
   focused: boolean;
+  /** Shared pin (`herdr.pinned` on herdr-core): pinned agents sort first. */
+  pinned?: boolean;
 }
 
 export interface Rect {

@@ -143,6 +143,7 @@ export default function WorkspaceScreen() {
       renderDrawerContent={() => (
         <Sidebar
           hostName={session.host.name}
+          backend={session.backend}
           session={s.session}
           sessions={s.sessions}
           snapshot={snap}

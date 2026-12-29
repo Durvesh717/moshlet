@@ -1,5 +1,5 @@
-import { agentName, panesOf, tabName, tabsOf, urgency, type SessionInfo, type Snapshot } from "@moshlet/core";
-import { ChevronDown, ChevronRight, ChevronsUpDown, LayoutGrid, Monitor, Plus, Search } from "lucide-react-native";
+import { agentName, panesOf, tabName, tabsOf, urgency, type HostBackend, type SessionInfo, type Snapshot } from "@moshlet/core";
+import { ChevronDown, ChevronRight, ChevronsUpDown, LayoutGrid, Monitor, Pin, Plus, Search } from "lucide-react-native";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -17,6 +17,7 @@ import { LinkIndicator, shortCwd } from "./TopBar";
 
 export function Sidebar(props: {
   hostName: string;
+  backend?: HostBackend;
   session: string;
   sessions: SessionInfo[];
   snapshot: Snapshot | null;
@@ -46,7 +47,7 @@ export function Sidebar(props: {
         const ws = snap.workspaces.find((w) => w.workspace_id === a.workspace_id);
         return `${agentName(a)} ${a.terminal_title_stripped ?? ""} ${ws?.label ?? ""}`.toLowerCase().includes(q);
       })
-      .sort((a, b) => urgency(a.agent_status) - urgency(b.agent_status));
+      .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || urgency(a.agent_status) - urgency(b.agent_status));
   }, [snap, q]);
 
   const workspaces = useMemo(
@@ -69,7 +70,9 @@ export function Sidebar(props: {
               <Text className="font-semibold text-lg" numberOfLines={1}>
                 {props.hostName}
               </Text>
-              <Text className="text-sm text-muted-foreground">{props.session} session</Text>
+              <Text className="text-sm text-muted-foreground">
+                {props.backend === "hc" ? (props.session === "default" ? "herdr app" : `herdr app · ${props.session}`) : `${props.session} session`}
+              </Text>
             </View>
             <View className="size-10 items-center justify-center rounded-md border border-border-strong bg-secondary">
               <Icon as={ChevronsUpDown} size={18} className="text-foreground" />
@@ -77,7 +80,9 @@ export function Sidebar(props: {
           </Pressable>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" sideOffset={8} className="min-w-[240px] rounded-xl border-border-strong bg-card py-2.5">
-          <DropdownMenuLabel className="px-[18px] py-2 font-semibold text-[13px] tracking-[0.5px] text-muted-foreground">herdr sessions on {props.hostName}</DropdownMenuLabel>
+          <DropdownMenuLabel className="px-[18px] py-2 font-semibold text-[13px] tracking-[0.5px] text-muted-foreground">
+            {props.backend === "hc" ? `herdr app on ${props.hostName}` : `herdr sessions on ${props.hostName}`}
+          </DropdownMenuLabel>
           {props.sessions.map((s) => (
             <DropdownMenuItem key={s.name} disabled={!s.running} onPress={() => props.onSwitchSession(s.name)} className="px-[18px] py-3.5">
               <Text className={cn("text-base", s.name === props.session ? "font-semibold text-brand" : s.running ? "text-foreground" : "text-idle")}>
@@ -125,6 +130,7 @@ export function Sidebar(props: {
                   <Text className="shrink font-semibold text-base" numberOfLines={1}>
                     {agentName(a)}
                   </Text>
+                  {a.pinned && <Icon as={Pin} size={12} className="text-brand" />}
                 </View>
                 {!!a.terminal_title_stripped && (
                   <Text className="text-[13px] text-muted-foreground" numberOfLines={1}>
@@ -132,7 +138,7 @@ export function Sidebar(props: {
                   </Text>
                 )}
                 <Text className="text-xs text-faint" numberOfLines={1}>
-                  {ws?.label} · {tab ? tabName(tab) : ""}
+                  {[ws?.label, tab ? tabName(tab) : ""].filter(Boolean).join(" · ") || (a.cwd ? shortCwd(a.cwd) : "worker")}
                 </Text>
               </View>
               {a.agent_status === "blocked" && (

@@ -17,5 +17,8 @@ export * from "./herdr/api.ts";
 export * from "./herdr/decode.ts";
 export * from "./herdr/approval.ts";
 export * from "./herdr/dialog.ts";
+export * from "./hc/api.ts";
+export * from "./hc/doc.ts";
+export * from "./hc/snapshot.ts";
 export * from "./host/shell.ts";
 export * from "./host/link.ts";

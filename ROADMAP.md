@@ -32,6 +32,12 @@
      sheet also opens when the screen shows one.
    Each key is sent only while the dialog reads as it did when shown, and after every arrow the
    screen is read again to check the cursor moved one row and nothing else changed.
+6. **Herdr desktop app (`herdr-core` / `hc`)**: connects over SSH via `hc connect` (JSON-RPC 2.0),
+   streams `events.subscribe` alongside the desktop app's shared `herdr-app` layout document (with
+   CAS conflict retries and remote machine support), attaches terminals over `mosh-server` via
+   `hc attach` (shared with the desktop app without taking panes from each other), and syncs
+   `herdr.seen` and `herdr.pinned` labels. Tested against a real `hc`, `mosh-server` and loopback
+   `sshd` from Node.
 
 ## Next (not yet scheduled)
 
@@ -60,6 +66,9 @@
       may not load the shell profile.
 - **Merge phase 2 into `main`.** Phase 2 passes a fresh clone, the tests and use on a phone.
 - **Polish**
+  - **Paste into the terminal:** a Paste button using the device clipboard, wrapped in bracketed
+    paste (`\x1b[200~…\x1b[201~`) whenever the pane has mode 2004 on so multiline pastes don't
+    submit line by line.
   - Check the sidebar scrolls in landscape on a phone (not reproducible on the emulator).
   - Copied lines that herdr wrapped come out as separate lines: both the live screen and herdr's
     `recent` read arrive already wrapped at the pane's width.

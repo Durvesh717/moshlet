@@ -92,7 +92,7 @@ export function TopBar(props: {
       </DropdownMenu>
       <LinkIndicator conn={props.conn} />
       <IconButton icon={History} label="History" size={36} active={props.historyMode} onPress={props.onHistory} />
-      <Pill label={`${props.paneIndex}/${props.paneCount}`} onPress={props.onPaneMap} height={36} tone="muted" icon={LayoutGrid} />
+      {props.paneCount > 0 && <Pill label={`${props.paneIndex}/${props.paneCount}`} onPress={props.onPaneMap} height={36} tone="muted" icon={LayoutGrid} />}
     </View>
   );
 }

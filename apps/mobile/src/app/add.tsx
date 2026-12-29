@@ -1,4 +1,4 @@
-import { authorizedKeyLine, HostLink, type HostCheck } from "@moshlet/core";
+import { authorizedKeyLine, HostLink, type HostBackend, type HostCheck } from "@moshlet/core";
 import * as Clipboard from "expo-clipboard";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { ArrowLeft, Check, CircleAlert, Copy, KeyRound, ShieldCheck, X } from "lucide-react-native";
@@ -14,7 +14,7 @@ import { Label } from "@/components/ui/label";
 import { Text } from "@/components/ui/text";
 import { cn } from "@/lib/utils";
 import { devicePublicKey, SshConnection } from "../../modules/moshlet-native/ssh";
-import { newHostId, saveHosts, type Host } from "../lib/hosts";
+import { hostBackend, newHostId, saveHosts, type Host } from "../lib/hosts";
 import { closeHost, openHost } from "../lib/session";
 import { deviceIdentity, hostKeyCommand } from "../lib/ssh";
 import { toast, useApp } from "../lib/store";
@@ -61,6 +61,7 @@ export default function AddComputer() {
   const [publicKey, setPublicKey] = useState<string | null>(devicePublicKey());
   const [manualKey, setManualKey] = useState(false);
   const [check, setCheck] = useState<HostCheck | null>(null);
+  const [backend, setBackend] = useState<HostBackend>(existing ? hostBackend(existing) : "herdr");
   const [name, setName] = useState(existing?.name ?? "");
   const [session, setSession] = useState(existing?.session ?? "");
   const scroll = useRef<ScrollView>(null);
@@ -181,11 +182,41 @@ export default function AddComputer() {
     setCheck(r);
     if (!name) setName(r.hostname || target().address.split(".")[0]);
     const running = r.sessions.filter((s) => s.running);
-    if (!running.some((s) => s.name === session)) setSession((running.find((s) => s.default) ?? running[0])?.name ?? "");
+    const tuiReady = !!r.herdr && r.bridge && running.length > 0;
+    const hcReady = !!r.hc && r.hcOk;
+    const preferred: HostBackend = existing
+      ? hostBackend(existing)
+      : hcReady && !tuiReady
+        ? "hc"
+        : tuiReady
+          ? "herdr"
+          : r.hc && !r.herdr
+            ? "hc"
+            : "herdr";
+    setBackend(preferred);
+    if (preferred === "herdr") {
+      if (!running.some((s) => s.name === session)) setSession((running.find((s) => s.default) ?? running[0])?.name ?? "");
+    } else if (!session) {
+      setSession("default");
+    }
     go("check");
   };
 
-  const ready = !!check && !!check.mosh && !!check.herdr && check.bridge && check.sessions.some((s) => s.running);
+  const tuiReady = !!check && !!check.mosh && !!check.herdr && check.bridge && check.sessions.some((s) => s.running);
+  const hcReady = !!check && !!check.mosh && !!check.hc && check.hcOk;
+  const ready = backend === "hc" ? hcReady : tuiReady;
+  const bothPresent = !!check && !!check.hc && !!check.herdr;
+
+  const selectBackend = (next: HostBackend) => {
+    setBackend(next);
+    if (!check) return;
+    if (next === "herdr") {
+      const running = check.sessions.filter((s) => s.running);
+      if (!running.some((s) => s.name === session)) setSession((running.find((s) => s.default) ?? running[0])?.name ?? "");
+    } else if (!session || check.sessions.some((s) => s.name === session && s.name !== "default")) {
+      setSession("default");
+    }
+  };
 
   const finish = () =>
     run(async () => {
@@ -200,6 +231,7 @@ export default function AddComputer() {
         user: t.user,
         hostKey: conn.hostKey,
         keyType: conn.keyType,
+        backend,
         session: session || "default",
         lastUsedAt: Date.now(),
       };
@@ -256,8 +288,8 @@ export default function AddComputer() {
               <Small>Panes stream over mosh, so they survive bad networks and sleep.</Small>
               <Command text={MOSH_INSTALL[os]} onCopy={copy} />
             </Item>
-            <Item n={4} title="herdr running">
-              <Small>Start herdr there as usual. Moshlet shows its workspaces, tabs and agents.</Small>
+            <Item n={4} title="herdr or Herdr app installed">
+              <Small>Run the Herdr desktop app (herdr-core / hc) or start herdr TUI there. Moshlet shows its spaces, tabs and agents.</Small>
             </Item>
             <Note>Moshlet checks all of this in the last step and tells you what's missing.</Note>
             <Action label="Continue" onPress={() => go("where")} />
@@ -381,28 +413,58 @@ export default function AddComputer() {
             <CheckRow ok={!!check.mosh} label="mosh" detail={check.mosh ?? "not installed"}>
               {!check.mosh && <Command text={MOSH_INSTALL[os]} onCopy={copy} />}
             </CheckRow>
-            <CheckRow ok={!!check.herdr && check.bridge} label="herdr" detail={check.herdr ? `${check.herdrVersion ?? "installed"}${check.bridge ? "" : ": needs a newer herdr"}` : "not found on PATH"} />
-            <CheckRow
-              ok={check.sessions.some((s) => s.running)}
-              label="herdr running"
-              detail={check.sessions.some((s) => s.running) ? `${check.sessions.filter((s) => s.running).length} running` : "no session running"}
-            >
-              {!!check.herdr && !check.sessions.some((s) => s.running) && <Small>Start herdr on the computer, then check again.</Small>}
-            </CheckRow>
+            {bothPresent && (
+              <Field label="Connect to">
+                <Choices<HostBackend>
+                  value={backend}
+                  onChange={selectBackend}
+                  options={[
+                    { value: "hc", label: "Herdr app (hc)" },
+                    { value: "herdr", label: "herdr TUI" },
+                  ]}
+                />
+              </Field>
+            )}
+            {backend === "hc" ? (
+              <CheckRow
+                ok={!!check.hc && check.hcOk}
+                label="Herdr app (hc)"
+                detail={check.hc ? (check.hcOk ? `hc ${check.hcVersion ?? "installed"}` : (check.hcError ?? "incompatible hc")) : "hc not found on PATH"}
+              >
+                {!check.hc && <Small>Install the Herdr desktop app or herdr-core (hc) on the computer, then check again.</Small>}
+              </CheckRow>
+            ) : (
+              <>
+                <CheckRow
+                  ok={!!check.herdr && check.bridge}
+                  label="herdr"
+                  detail={check.herdr ? `${check.herdrVersion ?? "installed"}${check.bridge ? "" : ": needs a newer herdr"}` : "neither herdr nor hc found on PATH"}
+                />
+                <CheckRow
+                  ok={check.sessions.some((s) => s.running)}
+                  label="herdr running"
+                  detail={check.sessions.some((s) => s.running) ? `${check.sessions.filter((s) => s.running).length} running` : "no session running"}
+                >
+                  {!!check.herdr && !check.sessions.some((s) => s.running) && <Small>Start herdr on the computer, then check again.</Small>}
+                </CheckRow>
+              </>
+            )}
 
             {ready && (
               <>
-                <Field label="herdr session">
-                  <Choices
-                    value={session}
-                    onChange={setSession}
-                    options={check.sessions.map((s) => ({
-                      value: s.name,
-                      label: s.default && s.name !== "default" ? `${s.name} (default)` : s.name,
-                      disabled: !s.running,
-                    }))}
-                  />
-                </Field>
+                {backend === "herdr" && (
+                  <Field label="herdr session">
+                    <Choices
+                      value={session}
+                      onChange={setSession}
+                      options={check.sessions.map((s) => ({
+                        value: s.name,
+                        label: s.default && s.name !== "default" ? `${s.name} (default)` : s.name,
+                        disabled: !s.running,
+                      }))}
+                    />
+                  </Field>
+                )}
                 <Field label="Name in Moshlet">
                   <Input value={name} onChangeText={setName} autoCorrect={false} returnKeyType="done" className={cn(INPUT, "font-normal")} />
                 </Field>

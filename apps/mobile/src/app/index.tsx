@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { Text } from "@/components/ui/text";
-import { hostLabel, saveHosts, type Host } from "../lib/hosts";
+import { hostLabel, hostSessionLabel, saveHosts, type Host } from "../lib/hosts";
 import { openHost } from "../lib/session";
 import { toast, useApp } from "../lib/store";
 import { unlock } from "../lib/unlock";
@@ -84,7 +84,7 @@ export default function Hosts() {
             <View className="flex-1 gap-[3px]">
               <Text className="font-semibold text-lg">{h.name}</Text>
               <Text className="font-mono text-xs text-faint" numberOfLines={1}>
-                {hostLabel(h)} · {h.session}
+                {hostLabel(h)} · {hostSessionLabel(h)}
               </Text>
             </View>
             <Icon as={ChevronRight} size={20} className="text-faint" />

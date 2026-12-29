@@ -1,11 +1,14 @@
+import { checkHcHello, decodeHcTerminal, HcError, type HcCall, type HcTerminal } from "../hc/api.ts";
 import { HerdrError, subscriptions, type HerdrCall } from "../herdr/api.ts";
 import { posix, quote, ShellError, type Shell } from "./shell.ts";
 
 /**
  * Everything Moshlet does on the computer, as shell commands over SSH: herdr's API through
- * `herdr remote-api-bridge` (herdr's own stdio bridge), and mosh-server for terminals. Nothing
- * of Moshlet's is installed there.
+ * `herdr remote-api-bridge`, herdr-core's API through `hc connect`, and mosh-server for
+ * terminals. Nothing of Moshlet's is installed there.
  */
+
+export type HostBackend = "herdr" | "hc";
 
 export interface SessionInfo {
   name: string;
@@ -25,14 +28,28 @@ export interface MoshEndpoint {
 export interface HostCheck {
   hostname: string;
   user: string;
+  home: string | null;
   /** Path of herdr, or null when it isn't installed (or not on PATH). */
   herdr: string | null;
   herdrVersion: string | null;
   /** herdr has the stdio bridge Moshlet uses (herdr 0.9 and later). */
   bridge: boolean;
+  /** Path of hc (herdr-core, used by the Herdr desktop app), or null. */
+  hc: string | null;
+  hcVersion: string | null;
+  hcGeneration: number | null;
+  /** hc speaks a compatible protocol generation and exposes every method Moshlet needs. */
+  hcOk: boolean;
+  /** Why hc can't be used, when it's installed but incompatible or failed to answer. */
+  hcError: string | null;
   /** Path of mosh-server, or null. */
   mosh: string | null;
   sessions: SessionInfo[];
+}
+
+export interface HcWatch {
+  initial: { seq: number; terminals: HcTerminal[] };
+  close(): void;
 }
 
 /**
@@ -49,9 +66,14 @@ export const MOSH_IDLE_TIMEOUT_SEC = 20;
 const sessionEnv = (session: string): string =>
   "unset HERDR_SOCKET_PATH; " + (session === "default" ? "unset HERDR_SESSION; " : `HERDR_SESSION=${quote(session)}; export HERDR_SESSION; `);
 
+const hcSessionEnv = (session: string): string =>
+  session === "default" ? "unset HC_SESSION; " : `HC_SESSION=${quote(session)}; export HC_SESSION; `;
+
 const NO_HERDR = "MOSHLET-NO-HERDR";
+const NO_HC = "MOSHLET-NO-HC";
 const NO_MOSH = "MOSHLET-NO-MOSH";
 const findHerdr = `h=$(command -v herdr) || { echo ${NO_HERDR} >&2; exit 127; }; `;
+const findHc = `hc=$(command -v hc) || { echo ${NO_HC} >&2; exit 127; }; `;
 
 /** Tags this device's mosh-servers on the computer, so leftovers from a killed app can be found. */
 export const safeTag = (tag: string): string => tag.replace(/[^A-Za-z0-9]/g, "").slice(0, 24);
@@ -94,6 +116,87 @@ export class HostLink {
       if (msg.error) throw new HerdrError(msg.error.code ?? "error", msg.error.message ?? "herdr error");
       return msg.result ?? {};
     };
+  }
+
+  /** An HcCall bound to one hc session: each request runs one short-lived `hc connect`. */
+  hc(session = "default"): HcCall {
+    const command = posix(`${hcSessionEnv(session)}${findHc}exec "$hc" connect`);
+    return async (method, params) => {
+      const r = await this.shell.exec(command, {
+        stdin: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: params ?? {} }) + "\n",
+      });
+      const line = r.stdout.split("\n").find((l) => l.trim() !== "");
+      if (!line) {
+        if (r.stderr.includes(NO_HC)) throw new ShellError("no_hc", "hc (herdr-core) isn't installed on the computer (or isn't on PATH).");
+        throw new ShellError("hc_unavailable", hcFailure(r.stderr, r.status));
+      }
+      let msg: { result?: Record<string, unknown>; error?: { message?: string; data?: { kind?: string; hint?: string } } };
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        throw new HcError("bad_reply", `herdr-core's reply wasn't readable: ${line.slice(0, 80)}`);
+      }
+      if (msg.error) {
+        throw new HcError(msg.error.data?.kind ?? "error", msg.error.message ?? "herdr-core error", msg.error.data?.hint);
+      }
+      return msg.result ?? {};
+    };
+  }
+
+  /**
+   * Streams herdr-core events over plain `hc connect` (`events.subscribe`). Resolves with the
+   * initial terminal snapshot once confirmed, then forwards every `event` and `missed` notification.
+   */
+  watchHc(
+    session: string,
+    onMessage: (msg: Record<string, unknown>) => void,
+    onEnd: (reason: string) => void,
+  ): Promise<HcWatch> {
+    const command = posix(`${hcSessionEnv(session)}${findHc}exec "$hc" connect`);
+    const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events.subscribe", params: {} }) + "\n";
+    return new Promise((resolve, reject) => {
+      let started = false;
+      let ended = false;
+      let handle: { close(): void } | null = null;
+      const end = (reason: string, byUs = false) => {
+        if (ended) return;
+        ended = true;
+        handle?.close();
+        if (!started) reject(new ShellError("hc_unavailable", reason));
+        else if (!byUs) onEnd(reason);
+      };
+      const onLine = (line: string) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          return;
+        }
+        const err = msg.error as { message?: string; data?: { hint?: string } } | undefined;
+        if (err) {
+          const hint = err.data?.hint ? ` (${err.data.hint})` : "";
+          return end(`subscribe failed: ${err.message ?? "error"}${hint}`);
+        }
+        if (!started && msg.id === 1 && typeof msg.result === "object" && msg.result !== null) {
+          const res = msg.result as { seq?: unknown; terminals?: unknown };
+          const seq = typeof res.seq === "number" ? res.seq : 0;
+          const terminals = Array.isArray(res.terminals)
+            ? res.terminals.map(decodeHcTerminal).filter((t): t is HcTerminal => t !== undefined)
+            : [];
+          started = true;
+          resolve({ initial: { seq, terminals }, close: () => end("closed", true) });
+          return;
+        }
+        if (started && typeof msg.method === "string") onMessage(msg);
+      };
+      this.shell.stream(command, request, onLine, (reason) => end(reason || "herdr-core closed the event stream")).then(
+        (h) => {
+          handle = h;
+          if (ended) h.close();
+        },
+        (e: Error) => end(e.message),
+      );
+    });
   }
 
   /**
@@ -161,6 +264,28 @@ export class HostLink {
   }
 
   /**
+   * Starts mosh-server running `hc attach <terminal> --history <rows>`. Unlike herdr TUI,
+   * herdr-core lets several viewers share a terminal (last to type or resize sets its size), so
+   * the phone and desktop app stay attached together without taking panes from each other.
+   */
+  async startMoshHc(session: string, terminal: string, tag: string, historyRows = 0): Promise<MoshEndpoint> {
+    const rows = Math.max(0, Math.floor(historyRows));
+    const script =
+      `LANG="\${LANG:-C.UTF-8}"; export LANG MOSH_SERVER_NETWORK_TMOUT=${MOSH_IDLE_TIMEOUT_SEC}; ${hcSessionEnv(session)}` +
+      `command -v mosh-server >/dev/null || { echo ${NO_MOSH} >&2; exit 127; }; ${findHc}` +
+      `exec mosh-server new -s -c 256 -l LANG="$LANG" -l MOSHLET_CLIENT=${safeTag(tag)} -- "$hc" attach ${quote(terminal)} --history ${rows}`;
+    const r = await this.shell.exec(posix(script), { timeoutMs: 20_000 });
+    const connect = /MOSH CONNECT (\d+) (\S+)/.exec(r.stdout);
+    if (!connect) {
+      if (r.stderr.includes(NO_MOSH)) throw new ShellError("no_mosh", "mosh-server isn't installed on the computer.");
+      if (r.stderr.includes(NO_HC)) throw new ShellError("no_hc", "hc (herdr-core) isn't installed on the computer (or isn't on PATH).");
+      throw new ShellError("mosh_failed", `mosh-server didn't start: ${r.stderr.trim().slice(0, 300) || `exit ${r.status}`}`);
+    }
+    const pid = Number(/detached, pid = (\d+)/.exec(r.stderr)?.[1] ?? 0);
+    return { port: Number(connect[1]), key: connect[2], pid };
+  }
+
+  /**
    * Ends one of this device's mosh-servers; herdr then gives its pane back its desktop size. With
    * a phone connected, mosh-server takes the first signal as "shut down politely" and waits for an
    * acknowledgement; a second makes it quit, and SIGKILL is the last resort. Runs in the
@@ -182,11 +307,14 @@ export class HostLink {
     return Number(r.stdout.trim()) || 0;
   }
 
-  /** What's installed and running, for setup. */
+  /** What's installed and running, for setup (both herdr TUI and herdr-core / hc). */
   async check(): Promise<HostCheck> {
+    const helloReq = quote(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } }));
     const script =
-      `echo "host=$(uname -n)"; echo "user=$(id -un)"; ` +
+      `echo "host=$(uname -n)"; echo "user=$(id -un)"; echo "home=$HOME"; ` +
       `m=$(command -v mosh-server) && echo "mosh=$m"; ` +
+      `if hc=$(command -v hc); then echo "hc=$hc"; echo "hcVersion=$("$hc" --version 2>/dev/null)"; ` +
+      `hh=$(echo ${helloReq} | "$hc" connect 2>/dev/null | head -n 1); echo "hcHello=$hh"; fi; ` +
       `if h=$(command -v herdr); then echo "herdr=$h"; echo "herdrVersion=$("$h" --version 2>/dev/null)"; ` +
       `b=$("$h" remote-api-bridge --check 2>/dev/null) && echo "bridge=$b"; printf "sessions="; "$h" session list --json 2>/dev/null; fi; true`;
     const r = await this.shell.exec(posix(script));
@@ -204,12 +332,46 @@ export class HostLink {
         // herdr is there but couldn't list sessions; shown as "no sessions".
       }
     }
+    const hc = value("hc");
+    const hcVersion = value("hcVersion")?.replace(/^hc\s+/, "") || null;
+    const hcHelloRaw = value("hcHello");
+    let hcGeneration: number | null = null;
+    let hcOk = false;
+    let hcError: string | null = null;
+    if (hc) {
+      if (!hcHelloRaw) {
+        hcError = "hc didn't answer hello";
+      } else {
+        try {
+          const parsed = JSON.parse(hcHelloRaw) as { result?: unknown; error?: { message?: string; data?: { hint?: string } } };
+          if (parsed.error) {
+            hcError = parsed.error.data?.hint ? `${parsed.error.message ?? "hc error"} (${parsed.error.data.hint})` : (parsed.error.message ?? "hc error");
+          } else {
+            const compat = checkHcHello(parsed.result);
+            if (compat.ok) {
+              hcOk = true;
+              hcGeneration = compat.hello.generation;
+            } else {
+              hcError = compat.message;
+            }
+          }
+        } catch {
+          hcError = "hc's hello reply wasn't readable";
+        }
+      }
+    }
     return {
       hostname: value("host") ?? "",
       user: value("user") ?? "",
+      home: value("home"),
       herdr: value("herdr"),
       herdrVersion: value("herdrVersion")?.replace(/^herdr\s+/, "") || null,
       bridge: !!value("bridge"),
+      hc,
+      hcVersion,
+      hcGeneration,
+      hcOk,
+      hcError,
       mosh: value("mosh"),
       sessions,
     };
@@ -251,3 +413,19 @@ function parseSessions(json: string): SessionInfo[] {
 }
 
 const firstLine = (s: string): string => s.trim().split("\n")[0] ?? "";
+
+function hcFailure(stderr: string, status: number | null): string {
+  const trimmed = stderr.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { message?: string; data?: { hint?: string }; hint?: string } };
+      const msg = parsed.error?.message;
+      const hint = parsed.error?.data?.hint ?? parsed.error?.hint;
+      if (msg) return hint ? `${msg} (${hint})` : msg;
+    } catch {
+      // plain stderr text
+    }
+    return firstLine(trimmed);
+  }
+  return `herdr-core didn't answer (exit ${status})`;
+}

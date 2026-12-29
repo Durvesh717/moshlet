@@ -1,4 +1,4 @@
-import { blankCell, BLANK, cell, DEFAULT, PLAIN, type Cell, type Style } from "./style.ts";
+import { Attr, blankCell, BLANK, cell, DEFAULT, has, PLAIN, type Cell, type Style } from "./style.ts";
 
 const NBSP = " ";
 /**
@@ -69,6 +69,35 @@ export class Screen {
   text(): string {
     const out: string[] = [];
     for (let y = 0; y < this.rows; y++) out.push(this.rowText(y));
+    return out.join("\n");
+  }
+
+  /**
+   * Screen text with SGR inverse markers around cells that carry a background or inverse style,
+   * so `parseApproval` can tell which tab of a question form is highlighted even when the backend
+   * (`hc`'s `terminal.read`) returns plain text.
+   */
+  ansiText(): string {
+    const out: string[] = [];
+    for (let y = 0; y < this.rows; y++) {
+      const row = this.lines[y];
+      let last = row.length - 1;
+      while (last >= 0 && row[last].width !== 0 && (row[last].text === "" || row[last].text === " ") && row[last].style.bg === DEFAULT && !has(row[last].style, Attr.INVERSE)) last--;
+      let s = "";
+      let marked = false;
+      for (let x = 0; x <= last; x++) {
+        const c = row[x];
+        if (c.width === 0) continue;
+        const m = c.style.bg !== DEFAULT || has(c.style, Attr.INVERSE);
+        if (m !== marked) {
+          s += m ? "\x1b[7m" : "\x1b[0m";
+          marked = m;
+        }
+        s += c.text === "" ? " " : c.text;
+      }
+      if (marked) s += "\x1b[0m";
+      out.push(s);
+    }
     return out.join("\n");
   }
 
